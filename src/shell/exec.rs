@@ -5021,6 +5021,209 @@ fn seed_home_from_userprofile(env: &mut HashMap<OsString, OsString>) {
     }
 }
 
+/// Takes one shell word from the front of `s`, preserving its outer quotes.
+fn take_raw_token(s: &str) -> Option<(String, &str)> {
+    let s = s.trim_start();
+    if s.is_empty() {
+        return None;
+    }
+    let first = s.chars().next()?;
+    let mut i = 0usize;
+    if first == '\'' || first == '"' {
+        let quote = first;
+        i += quote.len_utf8();
+        while i < s.len() {
+            let ch = s[i..].chars().next()?;
+            if ch == '\\' && quote == '"' && i + 1 < s.len() {
+                let next_len = s[i + 1..].chars().next()?.len_utf8();
+                i += 1 + next_len;
+                continue;
+            }
+            if ch == quote {
+                i += ch.len_utf8();
+                return Some((s[..i].to_string(), &s[i..]));
+            }
+            i += ch.len_utf8();
+        }
+        None
+    } else {
+        while i < s.len() {
+            let ch = s[i..].chars().next()?;
+            if ch.is_whitespace() {
+                break;
+            }
+            i += ch.len_utf8();
+        }
+        Some((s[..i].to_string(), &s[i..]))
+    }
+}
+
+/// Removes one outer quote pair. Single-quoted content is kept verbatim;
+/// double-quoted content only unescapes `\"`, `\\`, `\$` and `` \` ``.
+fn unquote_token(raw: &str) -> String {
+    let t = raw.trim();
+    if t.len() >= 2 && t.starts_with('\'') && t.ends_with('\'') {
+        return t[1..t.len() - 1].to_string();
+    }
+    if t.len() >= 2 && t.starts_with('"') && t.ends_with('"') {
+        let inner = &t[1..t.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\\' {
+                if let Some(&n) = chars.peek() {
+                    if matches!(n, '"' | '\\' | '$' | '`') {
+                        out.push(n);
+                        chars.next();
+                        continue;
+                    }
+                }
+            }
+            out.push(c);
+        }
+        return out;
+    }
+    t.to_string()
+}
+
+/// Returns false when the raw cmd script contains POSIX-level operators that
+/// must stay visible to the shell parser (`|`, `<`, `>`, `;`, `&&`, `||`, a
+/// bare `&`, or a newline). `^&` is allowed because it is unambiguously cmd's
+/// escaped ampersand and is the case this passthrough exists for.
+fn cmd_tail_is_single_script(tail: &str) -> bool {
+    let bytes = tail.as_bytes();
+    let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match quote {
+            Some(q) => {
+                if b == q {
+                    quote = None;
+                }
+            }
+            None => match b {
+                b'"' | b'\'' => quote = Some(b),
+                b'|' | b'<' | b'>' | b';' | b'\n' | b'\r' => return false,
+                b'&' => {
+                    let escaped = i > 0 && bytes[i - 1] == b'^';
+                    if !escaped || bytes.get(i + 1) == Some(&b'&') {
+                        return false;
+                    }
+                }
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Detects `cmd /c <script>` where the script is the final token. The script
+/// is taken from the raw string so `^&` and other cmd metacharacters are not
+/// split by the POSIX parser.
+fn detect_cmd_script(cmd: &str) -> Option<(String, Vec<String>)> {
+    let (prog_raw, rest) = take_raw_token(cmd)?;
+    let prog = unquote_token(&prog_raw);
+    let base = Path::new(&prog)
+        .file_name()?
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    if base.trim_end_matches(".exe") != "cmd" {
+        return None;
+    }
+    let mut cursor = rest;
+    let mut args: Vec<String> = Vec::new();
+    loop {
+        let (tok_raw, r) = take_raw_token(cursor)?;
+        let tok = unquote_token(&tok_raw);
+        if tok.eq_ignore_ascii_case("/c") {
+            let tail = r.trim();
+            if tail.is_empty() || !cmd_tail_is_single_script(tail) {
+                return None;
+            }
+            args.push("/c".to_string());
+            args.push(unquote_token(tail));
+            return Some((prog, args));
+        }
+        if tok.starts_with('/') && tok.len() <= 3 {
+            args.push(tok);
+            cursor = r;
+        } else {
+            return None;
+        }
+    }
+}
+
+async fn run_cmd_passthrough(
+    prog: &str,
+    args: Vec<String>,
+    cwd: &Path,
+    timeout_ms: Option<u64>,
+    extra_env: Option<&HashMap<OsString, OsString>>,
+    start: Instant,
+) -> Option<RunOutput> {
+    let mut env = runner_win::cached_process_env();
+    if let Some(extra) = extra_env {
+        for (k, v) in extra {
+            let stale_key = env
+                .keys()
+                .find(|existing| {
+                    existing
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(&k.to_string_lossy())
+                })
+                .cloned();
+            if let Some(sk) = stale_key {
+                env.remove(&sk);
+            }
+            env.insert(k.clone(), v.clone());
+        }
+    }
+    seed_home_from_userprofile(&mut env);
+    let exe = runner_win::resolve_executable(OsStr::new(prog), cwd, &env).ok()?;
+    let args_os: Vec<OsString> = args.into_iter().map(OsString::from).collect();
+    let deadline = timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
+    let abort = AtomicBool::new(false);
+    let cwd_owned = cwd.to_path_buf();
+
+    let res = tokio::task::spawn_blocking(move || {
+        runner_win::run_external::<std::fs::File>(
+            &exe,
+            &args_os,
+            &cwd_owned,
+            &env,
+            None,
+            deadline,
+            &abort,
+            None,
+        )
+    })
+    .await
+    .ok()?
+    .ok()?;
+
+    let elapsed = start.elapsed();
+    Some(RunOutput {
+        stdout: String::from_utf8_lossy(&res.stdout).into_owned(),
+        raw_stdout_bytes: None,
+        stderr: String::from_utf8_lossy(&res.stderr).into_owned(),
+        exit_code: res.exit_code,
+        elapsed_ms: elapsed.as_millis(),
+        elapsed_us: elapsed.as_micros(),
+        used_builtin: false,
+        used_external: true,
+        reaped_helpers: res.reaped_helpers,
+        timed_out: res.timed_out,
+        web_tag: None,
+        hint: None,
+        source_ref: None,
+        web_raw_bytes: 0,
+        web_hits: 0,
+        web_cached_hits: 0,
+    })
+}
+
 pub(super) async fn run_command_with_root_env_and_files_cancel(
     cmd: &str,
     cwd: Option<&str>,
@@ -5087,6 +5290,14 @@ async fn run_command_with_root_env_and_files_cancel_opts(
             &format!("cwd is not an existing directory: {}", resolved_cwd.display()),
             1,
         ));
+    }
+
+    if let Some((prog, args)) = detect_cmd_script(cmd) {
+        if let Some(out) =
+            run_cmd_passthrough(&prog, args, &resolved_cwd, timeout_ms, extra_env, start).await
+        {
+            return Ok(out);
+        }
     }
 
     validate_shell_complexity(cmd).map_err(anyhow::Error::msg)?;
