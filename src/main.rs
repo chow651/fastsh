@@ -175,6 +175,8 @@ struct RunArgs {
     timeout_ms: Option<u64>,
     /// Fold repetitive build/test chatter and duplicate lines (default false)
     compact: Option<bool>,
+    /// Return raw output without digest (alias for max_output_bytes: 0)
+    raw: Option<bool>,
     /// Max response bytes before content-typed framing + %TEMP% spill (default 8800 on Antigravity/unknown, 16384 on Claude/Codex/Cursor; >9500 spills in Antigravity; 0 disables)
     max_output_bytes: Option<usize>,
 }
@@ -199,6 +201,8 @@ struct BatchJobArg {
 struct RunBatchArgs {
     /// Shorthand command strings sharing top-level `cwd` (use this or `jobs`)
     cmds: Option<Vec<String>>,
+    /// Single command shorthand (alias for cmds: ["..."])
+    cmd: Option<String>,
     /// Detailed job objects supporting per-job `cwd` and DAG `id`/`after` dependencies
     jobs: Option<Vec<BatchJobArg>>,
     /// Default working directory for all jobs in this batch
@@ -392,9 +396,12 @@ impl FastshMcp {
         let t0 = Instant::now();
         let compact = args.compact.unwrap_or(false);
         let client = self.client_for(&ctx);
-        let cap = args
-            .max_output_bytes
-            .unwrap_or_else(|| self.default_run_cap_for_client(&client));
+        let cap = if args.raw.unwrap_or(false) {
+            0
+        } else {
+            args.max_output_bytes
+                .unwrap_or_else(|| self.default_run_cap_for_client(&client))
+        };
         let (cancel, _guard) = link_mcp_cancel(&ctx);
         match shell::run_command_with_root_cancel(
             &args.cmd,
@@ -471,6 +478,21 @@ impl FastshMcp {
         Parameters(args): Parameters<RunBatchArgs>,
     ) -> Result<CallToolResult, McpError> {
         let mut jobs: Vec<BatchJob> = Vec::new();
+        if args.cmd.is_some() && (args.cmds.is_some() || args.jobs.is_some()) {
+            return Ok(CallToolResult::error(vec![ContentBlock::text(
+                "use `cmd` or `cmds`/`jobs`, not both\n[0ms · error]",
+            )]));
+        }
+        if let Some(single) = args.cmd {
+            jobs.push(BatchJob {
+                id: None,
+                cmd: single,
+                cwd: args.cwd.clone(),
+                timeout_ms: args.timeout_ms,
+                after: Vec::new(),
+                after_any: Vec::new(),
+            });
+        }
         if let Some(cmds) = args.cmds {
             for c in cmds {
                 jobs.push(BatchJob {
