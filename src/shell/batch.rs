@@ -26,11 +26,17 @@ pub async fn run_batch_with_root(
     run_batch_with_opts(jobs, max_concurrency, root, false).await
 }
 
+/// Outputs larger than this are not injected through `$OUT_<id>`: the
+/// Windows environment block becomes unreliable and dependent commands can
+/// hang or fail with a bogus path. Callers must use `$FILE_<id>` instead.
+const OUT_ENV_LIMIT: usize = 16 * 1024;
+
 #[derive(Clone)]
 struct JobDone {
     ok: bool,
     out_val: String,
     file_val: Option<PathBuf>,
+    truncated: bool,
 }
 
 enum DepResolution {
@@ -55,13 +61,24 @@ fn resolve_ready_deps(
             Some(st) if !st.ok => {
                 return DepResolution::Skip(format!("skipped: dependency '{dep_id}' failed"));
             }
+            Some(st) if st.truncated => {
+                return DepResolution::Skip(format!(
+                    "skipped: $OUT_{dep_id} exceeded {OUT_ENV_LIMIT} bytes and was truncated; use $FILE_{dep_id}"
+                ));
+            }
             Some(_) => {}
         }
     }
     for dep_id in &job.after_any {
         let d_idx = id_map[dep_id];
-        if done_states[d_idx].is_none() {
-            all_ready = false;
+        match &done_states[d_idx] {
+            None => all_ready = false,
+            Some(st) if st.truncated => {
+                return DepResolution::Skip(format!(
+                    "skipped: $OUT_{dep_id} exceeded {OUT_ENV_LIMIT} bytes and was truncated; use $FILE_{dep_id}"
+                ));
+            }
+            Some(_) => {}
         }
     }
     if !all_ready {
@@ -408,7 +425,7 @@ pub async fn run_batch_with_opts_cancel(
             }
 
             if let Some(idx) = my_idx {
-                let (out_val, file_val) = match &res {
+                let (out_val, file_val, truncated) = match &res {
                     Ok(r) => {
                         let trimmed = r.stdout.trim_end().to_string();
                         let file_opt = if file_referenced_ids.contains(&idx) {
@@ -427,19 +444,22 @@ pub async fn run_batch_with_opts_cancel(
                         } else {
                             None
                         };
-                        let env_val = if trimmed.len() > 16_384 {
-                            trimmed[..output::floor_char_boundary(&trimmed, 16_384)].to_string()
+                        let truncated = trimmed.len() > OUT_ENV_LIMIT;
+                        let env_val = if truncated {
+                            trimmed[..output::floor_char_boundary(&trimmed, OUT_ENV_LIMIT)]
+                                .to_string()
                         } else {
                             trimmed
                         };
-                        (env_val, file_opt)
+                        (env_val, file_opt, truncated)
                     }
-                    Err(_) => (String::new(), None),
+                    Err(_) => (String::new(), None, false),
                 };
                 done_states.lock()[idx] = Some(JobDone {
                     ok,
                     out_val,
                     file_val,
+                    truncated,
                 });
                 notify.notify_waiters();
             } else if fail_fast && !ok {
