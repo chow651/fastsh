@@ -4213,6 +4213,66 @@ pub(super) fn is_readonly_external(cmd_name: &str, args: &[OsString]) -> bool {
     }
 }
 
+fn env_get_ci(env: &HashMap<OsString, OsString>, key: &str) -> Option<OsString> {
+    env.iter()
+        .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case(key))
+        .map(|(_, v)| v.clone())
+}
+
+/// Prefer Git Bash over the WSL launcher for a bare `bash`/`sh` command.
+/// `C:\Windows\System32\bash.exe` mangles `$` and other quoted arguments.
+fn preferred_bash(prog: &str, cwd: &Path, env: &HashMap<OsString, OsString>) -> Option<PathBuf> {
+    let base = Path::new(prog)
+        .file_name()?
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    if !matches!(base.as_str(), "bash" | "bash.exe" | "sh" | "sh.exe") {
+        return None;
+    }
+    if prog.contains('\\') || prog.contains('/') {
+        return None;
+    }
+    let exe = if base.starts_with("sh") {
+        "sh.exe"
+    } else {
+        "bash.exe"
+    };
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    for key in ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"] {
+        if let Some(pf) = env_get_ci(env, key) {
+            candidates.push(PathBuf::from(pf).join("Git").join("bin").join(exe));
+        }
+    }
+    if let Some(local) = env_get_ci(env, "LOCALAPPDATA") {
+        candidates.push(
+            PathBuf::from(local)
+                .join("Programs")
+                .join("Git")
+                .join("bin")
+                .join(exe),
+        );
+    }
+    if let Ok(git) = runner_win::resolve_executable(OsStr::new("git"), cwd, env) {
+        if let Some(root) = git.parent().and_then(|p| p.parent()) {
+            candidates.push(root.join("bin").join(exe));
+            candidates.push(root.join("usr").join("bin").join(exe));
+        }
+    }
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+/// Resolves an external command, routing bare `bash`/`sh` to Git Bash first.
+fn resolve_external_exe(
+    cmd_name: &str,
+    cwd: &Path,
+    env: &HashMap<OsString, OsString>,
+) -> Result<PathBuf, String> {
+    if let Some(p) = preferred_bash(cmd_name, cwd, env) {
+        return Ok(p);
+    }
+    runner_win::resolve_executable(OsStr::new(cmd_name), cwd, env)
+}
+
 impl ShellCommand for ExternalWinCommand {
     fn execute(&self, context: ShellCommandContext) -> LocalBoxFuture<'static, ExecuteResult> {
         self.ctx.stats.used_external.store(true, Ordering::Relaxed);
@@ -4240,7 +4300,7 @@ impl ShellCommand for ExternalWinCommand {
             let stats_for_ext = ctx.stats.clone();
             let abort_ev = ctx.abort_event.clone();
             let code = tokio::task::spawn_blocking(move || {
-                let exe = match runner_win::resolve_executable(OsStr::new(&command_name), &cwd, &env) {
+                let exe = match resolve_external_exe(&command_name, &cwd, &env) {
                     Ok(p) => p,
                     Err(msg) => {
                         let _ = stderr.write_line(&msg);
@@ -4588,7 +4648,7 @@ async fn try_direct_external(
             Some(env) => env,
             None => runner_win::cached_process_env_ref(),
         };
-        let exe = match runner_win::resolve_executable(OsStr::new(&name_owned), &cwd_owned, proc_env) {
+        let exe = match resolve_external_exe(&name_owned, &cwd_owned, proc_env) {
             Ok(p) => p,
             Err(msg) => {
                 let code = if msg.contains("command not found") { 127 } else { 1 };
@@ -5680,7 +5740,7 @@ pub(crate) fn dispatch_subcommand(
         }
     }
 
-    let exe = match runner_win::resolve_executable(OsStr::new(cmd_name), cwd, env) {
+    let exe = match resolve_external_exe(cmd_name, cwd, env) {
         Ok(p) => p,
         Err(msg) => {
             return (
