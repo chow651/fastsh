@@ -4569,9 +4569,25 @@ async fn try_direct_external(
     let inv_root = root.map(|p| p.to_path_buf()).unwrap_or_else(|| cwd.to_path_buf());
     let stats_for_ext = stats.clone();
     let abort_ev_for_ext = abort_event.clone();
-    let proc_env = runner_win::cached_process_env_ref();
+    let seeded_env: Option<HashMap<OsString, OsString>> = {
+        let cached = runner_win::cached_process_env_ref();
+        if cached
+            .keys()
+            .any(|k| k.to_string_lossy().eq_ignore_ascii_case("HOME"))
+        {
+            None
+        } else {
+            let mut env = cached.clone();
+            seed_home_from_userprofile(&mut env);
+            Some(env)
+        }
+    };
 
     let mut handle = tokio::task::spawn_blocking(move || -> (i32, String, String) {
+        let proc_env: &HashMap<OsString, OsString> = match &seeded_env {
+            Some(env) => env,
+            None => runner_win::cached_process_env_ref(),
+        };
         let exe = match runner_win::resolve_executable(OsStr::new(&name_owned), &cwd_owned, proc_env) {
             Ok(p) => p,
             Err(msg) => {
@@ -4927,6 +4943,24 @@ async fn try_direct_builtin(
 /// `ms + 200` arithmetic.
 const MAX_TIMEOUT_MS: u64 = 365 * 24 * 60 * 60 * 1_000;
 
+/// Windows has no HOME; derive it from the first USERPROFILE (any case) so
+/// that `$HOME` matches what `~` already resolves to. An existing HOME wins.
+fn seed_home_from_userprofile(env: &mut HashMap<OsString, OsString>) {
+    if env
+        .keys()
+        .any(|k| k.to_string_lossy().eq_ignore_ascii_case("HOME"))
+    {
+        return;
+    }
+    if let Some(profile) = env
+        .iter()
+        .find(|(k, _)| k.to_string_lossy().eq_ignore_ascii_case("USERPROFILE"))
+        .map(|(_, v)| v.clone())
+    {
+        env.insert(OsString::from("HOME"), profile);
+    }
+}
+
 pub(super) async fn run_command_with_root_env_and_files_cancel(
     cmd: &str,
     cwd: Option<&str>,
@@ -5097,6 +5131,8 @@ async fn run_command_with_root_env_and_files_cancel_opts(
             env_vars.insert(k.clone(), v.clone());
         }
     }
+    // Windows has no HOME; derive it from USERPROFILE so `$HOME` matches `~`.
+    seed_home_from_userprofile(&mut env_vars);
     let handle = tokio::runtime::Handle::current();
     let stats_for_thread = stats.clone();
     let deadline = timeout_ms.map(|ms| Instant::now() + Duration::from_millis(ms));
